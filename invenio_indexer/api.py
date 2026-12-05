@@ -292,27 +292,28 @@ class RecordIndexer(object):
             be used instead.
         """
         with current_celery_app.pool.acquire(block=True) as conn:
-            consumer = Consumer(
+            # A previous task failure may have closed this pooled connection.
+            conn.ensure_connection(max_retries=1)
+            with Consumer(
                 connection=conn,
                 queue=self.mq_queue.name,
                 exchange=self.mq_exchange.name,
                 routing_key=self.mq_routing_key,
-            )
+            ) as consumer:
+                req_timeout = current_app.config["INDEXER_BULK_REQUEST_TIMEOUT"]
+                search_bulk_kwargs = search_bulk_kwargs or {}
+                bulk_index_max_items = (
+                    bulk_index_max_items or self._bulk_index_max_items
+                )
 
-            req_timeout = current_app.config["INDEXER_BULK_REQUEST_TIMEOUT"]
-            search_bulk_kwargs = search_bulk_kwargs or {}
-            bulk_index_max_items = bulk_index_max_items or self._bulk_index_max_items
-
-            count = bulk(
-                self.client,
-                self._actionsiter(consumer.iterqueue(limit=bulk_index_max_items)),
-                stats_only=True,
-                request_timeout=req_timeout,
-                expand_action_callback=search.helpers.expand_action,
-                **search_bulk_kwargs,
-            )
-
-            consumer.close()
+                count = bulk(
+                    self.client,
+                    self._actionsiter(consumer.iterqueue(limit=bulk_index_max_items)),
+                    stats_only=True,
+                    request_timeout=req_timeout,
+                    expand_action_callback=search.helpers.expand_action,
+                    **search_bulk_kwargs,
+                )
 
         return count
 

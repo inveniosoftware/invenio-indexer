@@ -8,10 +8,12 @@ import json
 import uuid
 from unittest.mock import MagicMock, patch
 
+import pytest
 from celery.messaging import establish_connection
 from invenio_db import db
 from invenio_records.api import Record
-from invenio_search.engine import dsl
+from invenio_search import current_search_client
+from invenio_search.engine import dsl, search
 from jsonresolver import JSONResolver
 from jsonresolver.contrib.jsonref import json_loader_factory
 from kombu.compat import Consumer
@@ -163,6 +165,34 @@ def test_process_bulk_queue_errors(app, queue):
             assert RecordIndexer().process_bulk_queue() == 1
             assert len(ret["actions"]) == 1
             assert ret["actions"][0]["_id"] == str(r2.id)
+
+
+def test_process_bulk_queue_recovers_after_failure(app, queue):
+    """A search failure must not poison subsequent queue-processing tasks."""
+    with app.app_context():
+        index = f"bulk-recovery-{uuid.uuid4().hex}"
+        indexer = RecordIndexer(record_to_index=lambda record: index)
+        record = Record.create({"title": "queued"})
+        db.session.commit()
+        client = current_search_client
+        try:
+            client.index(
+                index=index,
+                id=str(record.id),
+                body={"title": "newer"},
+                version=record.revision_id + 1,
+                version_type="external_gte",
+            )
+            indexer.bulk_index([record.id])
+            with pytest.raises(search.helpers.BulkIndexError):
+                indexer.process_bulk_queue(search_bulk_kwargs={"ignore_status": ()})
+
+            assert indexer.process_bulk_queue() == (0, 0)
+            assert client.get(index=index, id=str(record.id))["_source"] == {
+                "title": "newer"
+            }
+        finally:
+            client.indices.delete(index=index, ignore=[404])
 
 
 def test_index(app):
