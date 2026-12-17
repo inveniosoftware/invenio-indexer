@@ -301,19 +301,31 @@ class RecordIndexer(object):
                 routing_key=self.mq_routing_key,
             ) as consumer:
                 req_timeout = current_app.config["INDEXER_BULK_REQUEST_TIMEOUT"]
-                search_bulk_kwargs = search_bulk_kwargs or {}
+                search_bulk_kwargs = dict(search_bulk_kwargs or {})
+                if self._version_type in {"external", "external_gte"}:
+                    # A superseded version must not abort the remaining chunks.
+                    search_bulk_kwargs.setdefault("ignore_status", (409,))
                 bulk_index_max_items = (
                     bulk_index_max_items or self._bulk_index_max_items
                 )
 
-                count = bulk(
-                    self.client,
-                    self._actionsiter(consumer.iterqueue(limit=bulk_index_max_items)),
-                    stats_only=True,
-                    request_timeout=req_timeout,
-                    expand_action_callback=search.helpers.expand_action,
-                    **search_bulk_kwargs,
-                )
+                try:
+                    count = bulk(
+                        self.client,
+                        self._actionsiter(
+                            consumer.iterqueue(limit=bulk_index_max_items)
+                        ),
+                        stats_only=True,
+                        request_timeout=req_timeout,
+                        expand_action_callback=search.helpers.expand_action,
+                        **search_bulk_kwargs,
+                    )
+                except search.helpers.BulkIndexError as error:
+                    # Keep error metadata without entire record documents.
+                    for item in error.errors:
+                        for result in item.values():
+                            result.pop("data", None)
+                    raise
 
         return count
 
