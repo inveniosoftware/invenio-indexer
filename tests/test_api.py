@@ -8,10 +8,12 @@ import json
 import uuid
 from unittest.mock import MagicMock, patch
 
+import pytest
 from celery.messaging import establish_connection
 from invenio_db import db
 from invenio_records.api import Record
-from invenio_search.engine import dsl
+from invenio_search import current_search_client
+from invenio_search.engine import dsl, search
 from jsonresolver import JSONResolver
 from jsonresolver.contrib.jsonref import json_loader_factory
 from kombu.compat import Consumer
@@ -163,6 +165,100 @@ def test_process_bulk_queue_errors(app, queue):
             assert RecordIndexer().process_bulk_queue() == 1
             assert len(ret["actions"]) == 1
             assert ret["actions"][0]["_id"] == str(r2.id)
+
+
+def test_process_bulk_queue_recovers_after_failure(app, queue):
+    """A search failure must not poison subsequent queue-processing tasks."""
+    with app.app_context():
+        index = f"bulk-recovery-{uuid.uuid4().hex}"
+        indexer = RecordIndexer(record_to_index=lambda record: index)
+        record = Record.create({"title": "queued"})
+        db.session.commit()
+        client = current_search_client
+        try:
+            client.index(
+                index=index,
+                id=str(record.id),
+                body={"title": "newer"},
+                version=record.revision_id + 1,
+                version_type="external_gte",
+            )
+            indexer.bulk_index([record.id])
+            with pytest.raises(search.helpers.BulkIndexError):
+                indexer.process_bulk_queue(search_bulk_kwargs={"ignore_status": ()})
+
+            assert indexer.process_bulk_queue() == (0, 0)
+            assert client.get(index=index, id=str(record.id))["_source"] == {
+                "title": "newer"
+            }
+        finally:
+            client.indices.delete(index=index, ignore=[404])
+
+
+@pytest.mark.parametrize("version_type", ["external", "external_gte"])
+def test_process_bulk_queue_skips_superseded_versions(app, queue, version_type):
+    """A stale update must not abort indexing the next chunk."""
+    with app.app_context():
+        index = f"bulk-conflicts-{uuid.uuid4().hex}"
+        indexer = RecordIndexer(
+            record_to_index=lambda record: index, version_type=version_type
+        )
+        records = [
+            Record.create({"title": title}) for title in ["first", "stale", "last"]
+        ]
+        db.session.commit()
+        client = current_search_client
+        kwargs = {"chunk_size": 1}
+        try:
+            client.index(
+                index=index,
+                id=str(records[1].id),
+                body={"title": "newer"},
+                version=records[1].revision_id + 1,
+                version_type="external_gte",
+            )
+            indexer.bulk_index([record.id for record in records])
+            assert indexer.process_bulk_queue(search_bulk_kwargs=kwargs) == (2, 1)
+            assert kwargs == {"chunk_size": 1}
+            assert [
+                client.get(index=index, id=str(record.id))["_source"]["title"]
+                for record in records
+            ] == ["first", "newer", "last"]
+
+            indexer.bulk_index([records[1].id])
+            with pytest.raises(search.helpers.BulkIndexError) as error:
+                indexer.process_bulk_queue(search_bulk_kwargs={"ignore_status": ()})
+            assert error.value.errors[0]["index"]["status"] == 409
+            assert "data" not in error.value.errors[0]["index"]
+        finally:
+            client.indices.delete(index=index, ignore=[404])
+
+
+def test_process_bulk_queue_error_omits_document(app, queue):
+    """Real indexing errors stay visible without embedding the record."""
+    with app.app_context():
+        index = f"bulk-errors-{uuid.uuid4().hex}"
+        indexer = RecordIndexer(record_to_index=lambda record: index)
+        record = Record.create(
+            {"title": "not-an-integer", "description": "large-payload"}
+        )
+        db.session.commit()
+        client = current_search_client
+        try:
+            client.indices.create(
+                index=index,
+                body={"mappings": {"properties": {"title": {"type": "integer"}}}},
+            )
+            indexer.bulk_index([record.id])
+            with pytest.raises(search.helpers.BulkIndexError) as error:
+                indexer.process_bulk_queue()
+            item = error.value.errors[0]["index"]
+            assert item["status"] == 400
+            assert item["_id"] == str(record.id)
+            assert "data" not in item
+            assert "large-payload" not in str(error.value)
+        finally:
+            client.indices.delete(index=index, ignore=[404])
 
 
 def test_index(app):
